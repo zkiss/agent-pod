@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+set -euo pipefail
+shopt -s dotglob nullglob
+
+link_agents() {
+    local source=$1 destination=$2 entry target
+    mkdir -p -- "$destination"
+    for entry in "$source"/*; do
+        target=$destination/${entry##*/}
+        if [[ -d $entry && ! -L $entry ]]; then
+            if [[ -L $target ]]; then
+                rm -- "$target"
+            fi
+            link_agents "$entry" "$target"
+        else
+            if [[ -d $target && ! -L $target ]]; then
+                # Only remove the generated directory tree, never the mounted source.
+                rm -r -- "$target"
+            fi
+            ln -sfnT -- "$entry" "$target"
+        fi
+    done
+}
+
+# OpenCode scans /.opencode as a workspace ancestor. Keep the generated
+# catalog there so this launch's sources stay out of the persistent profile.
+config_dir=/.opencode
+if [[ -n ${AGENT_POD_SKILLS_JSON:-} ]]; then
+    printf '{"skills":%s}\n' "$AGENT_POD_SKILLS_JSON" > "$config_dir/opencode.json"
+fi
+
+# Combine the shared Markdown agents under one discovery root.
+# Link each mounted root into that tree without changing the relative agent IDs.
+for (( index=0; index<${AGENT_POD_AGENT_ROOTS:-0}; index++ )); do
+    link_agents "/run/agent-pod/agents/$index" "$config_dir/agents"
+done
+
+exec "$@"

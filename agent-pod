@@ -14,17 +14,19 @@ Usage: agent-pod [options] {tui|run|sessions|shell|build} [arguments]
 
 Options (before the command):
   --workspace DIR      Editable checkout (default: current directory)
-  --state-dir DIR      Host directory for this checkout's OpenCode data
-  --packages FILE      Alpine packages, one per line; relative to the workspace
-  --rebuild            Rebuild the selected image without the layer cache
-  --skills-dir DIR     Override the shared OpenCode skills directory
-  --agents-dir DIR     Override the shared OpenCode agents directory
-  --git-auth PROFILE   Select a Git profile (default: default)
+  --workspace-path PATH
+                       Container path under /workspace (default: checkout folder name)
+  --image IMAGE        Use an image already in local Podman storage
+  --rebuild            Rebuild the default image without the layer cache
+  --skills-dir DIR     Add a read-only OpenCode skills directory (repeatable)
+  --agents-dir DIR     Add a read-only OpenCode agents directory (repeatable)
+  --opencode-profile NAME
+                       Select OpenCode settings, sessions, and provider logins (default: default)
+  --git-profile NAME   Select a writable Git profile (otherwise use the default Git profile)
   --no-git-auth        Skip Git config and HTTPS credentials
-  --ssh-profile NAME   Select SSH settings and keys (default: Git profile or default)
-  --no-ssh-auth        Skip SSH keys and SSH agent forwarding
-  --ssh-agent          Forward the host SSH_AUTH_SOCK for this run
-  --pass-env NAME      Pass a named host environment variable (repeatable)
+  --ssh-profile NAME   Select a writable SSH profile (otherwise use the default SSH profile)
+  --no-ssh-auth        Skip SSH settings and keys
+  --env NAME=VALUE     Set a container environment variable (repeatable)
   --help               Show this help
 EOF
 }
@@ -40,67 +42,51 @@ hash() {
 
 # Only the files a Containerfile needs go into the build context.
 build_image() (
-    local recipe=$1
-    shift
     local context
     context=$(mktemp -d)
-    trap 'rm -f -- "$context/git-credential-agent-pod"; rmdir -- "$context"' EXIT
-    if [[ $recipe == Containerfile ]]; then
-        cp -- "$root/git-credential-agent-pod" "$context/"
-    fi
-    "${podman[@]}" build --http-proxy=false --file "$root/$recipe" "$@" "$context" >&2
+    trap 'rm -f -- "$context/agent-pod-entrypoint"; rmdir -- "$context"' EXIT
+    cp -- "$root/agent-pod-entrypoint" "$context/"
+    "${podman[@]}" build --http-proxy=false --file "$root/Containerfile" "$@" "$context" >&2
 )
-
-read_packages() {
-    local entry
-    while IFS= read -r entry || [[ -n $entry ]]; do
-        entry=${entry%%#*}
-        entry="${entry#"${entry%%[![:space:]]*}"}"
-        entry="${entry%"${entry##*[![:space:]]}"}"
-        [[ -n $entry ]] || continue
-        [[ $entry =~ ^[a-zA-Z0-9][a-zA-Z0-9._+~-]*$ ]] ||
-            fail "invalid Alpine package name in $package_file: $entry"
-        printf '%s\n' "$entry"
-    done < "$package_file"
-}
 
 mount_path() {
     local source
     source=$(realpath -e -- "$1")
     [[ $source != *:* ]] || fail "mount paths cannot contain a colon: $source"
-    run_args+=(--volume "$source:$2:$3${4-$selinux}")
+    run_args+=(--volume "$source:$2:$3$selinux")
 }
 
 root=$(dirname -- "$(realpath -e -- "${BASH_SOURCE[0]}")")
 config_dir=${XDG_CONFIG_HOME:-$HOME/.config}/agent-pod
 workspace=$PWD
-state_dir=
-package_file=
-skills_dir=
-agents_dir=
+workspace_path=
+custom_image=
+skills_dirs=()
+agents_dirs=()
+opencode_profile=
 git_profile=
 no_git_auth=false
 ssh_profile=
 no_ssh_auth=false
-ssh_agent=false
 rebuild=false
-forward_env=()
+container_env=()
 
 while (( $# )); do
     case $1 in
-        --workspace|--state-dir|--packages|--skills-dir|--agents-dir|--git-auth|--ssh-profile|--pass-env)
+        --workspace|--workspace-path|--image|--skills-dir|--agents-dir|--opencode-profile|--git-profile|--ssh-profile|--env)
             [[ -n ${2:-} ]] || fail "$1 needs a value"
             case $1 in
                 --workspace) workspace=$2 ;;
-                --state-dir) state_dir=$2 ;;
-                --packages) package_file=$2 ;;
-                --skills-dir) skills_dir=$2 ;;
-                --agents-dir) agents_dir=$2 ;;
-                --git-auth) git_profile=$2 ;;
+                --workspace-path) workspace_path=$2 ;;
+                --image) custom_image=$2 ;;
+                --skills-dir) skills_dirs+=("$2") ;;
+                --agents-dir) agents_dirs+=("$2") ;;
+                --opencode-profile) opencode_profile=$2 ;;
+                --git-profile) git_profile=$2 ;;
                 --ssh-profile) ssh_profile=$2 ;;
-                --pass-env)
-                    [[ $2 =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]] || fail "invalid environment variable name: $2"
-                    forward_env+=(--env "$2")
+                --env)
+                    [[ $2 =~ ^[a-zA-Z_][a-zA-Z0-9_]*= ]] || fail "--env expects NAME=VALUE"
+                    container_env+=(--env "$2")
                     ;;
             esac
             shift 2
@@ -108,7 +94,6 @@ while (( $# )); do
         --rebuild) rebuild=true; shift ;;
         --no-git-auth) no_git_auth=true; shift ;;
         --no-ssh-auth) no_ssh_auth=true; shift ;;
-        --ssh-agent) ssh_agent=true; shift ;;
         --help|-h) usage; exit 0 ;;
         -*) fail "unknown option: $1" ;;
         *) break ;;
@@ -124,23 +109,24 @@ esac
 if [[ $mode == build && $# -gt 0 ]]; then
     fail "build takes no arguments; place launcher options before build"
 fi
+if [[ -n $custom_image && $rebuild == true ]]; then
+    fail "--image cannot be combined with --rebuild"
+fi
 if $no_git_auth && [[ -n $git_profile ]]; then
-    fail "--no-git-auth cannot be combined with --git-auth"
+    fail "--no-git-auth cannot be combined with --git-profile"
 fi
-if $no_ssh_auth && [[ -n $ssh_profile || $ssh_agent == true ]]; then
-    fail "--no-ssh-auth cannot be combined with --ssh-profile or --ssh-agent"
-fi
-if [[ -n $git_profile ]]; then
-    [[ $git_profile =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] || fail "invalid Git profile name: $git_profile"
-    [[ -d $config_dir/git/$git_profile ]] || fail "Git profile not found: $config_dir/git/$git_profile"
+if $no_ssh_auth && [[ -n $ssh_profile ]]; then
+    fail "--no-ssh-auth cannot be combined with --ssh-profile"
 fi
 git_profile=${git_profile:-default}
-if [[ -n $ssh_profile ]]; then
-    [[ $ssh_profile =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] || fail "invalid SSH profile name: $ssh_profile"
-    [[ -d $config_dir/ssh/$ssh_profile || -d $config_dir/git/$ssh_profile/ssh ]] ||
-        fail "SSH profile not found: $ssh_profile"
-fi
-ssh_profile=${ssh_profile:-$git_profile}
+[[ $git_profile =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] ||
+    fail "invalid Git profile name: $git_profile"
+opencode_profile=${opencode_profile:-default}
+[[ $opencode_profile =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] ||
+    fail "invalid OpenCode profile name: $opencode_profile"
+ssh_profile=${ssh_profile:-default}
+[[ $ssh_profile =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] ||
+    fail "invalid SSH profile name: $ssh_profile"
 
 [[ $EUID != 0 ]] || fail "run as your regular user with rootless Podman, without sudo"
 command -v podman >/dev/null || fail "Podman is required; install it and verify 'podman info' as your regular user"
@@ -151,33 +137,27 @@ if [[ $mode != build ]]; then
     [[ $workspace != / && $workspace != "$(realpath -e -- "$HOME")" ]] ||
         fail "select a project directory instead of mounting your whole home or /"
 fi
-
-packages=
-if [[ -n $package_file ]]; then
-    [[ $package_file = /* ]] || package_file=$workspace/$package_file
-    [[ -f $package_file && -r $package_file ]] || fail "cannot read package list: $package_file"
-    packages=$(read_packages | LC_ALL=C sort -u)
+if [[ -z $workspace_path ]]; then
+    workspace_path=${workspace##*/}
+else
+    workspace_path=${workspace_path#/workspace/}
 fi
-
-base_key=$(cat -- "$root/Containerfile" "$root/git-credential-agent-pod" | hash)
-base=localhost/agent-pod-base:$base_key
-build_flags=()
-if $rebuild; then build_flags+=(--no-cache); fi
-if { $rebuild && [[ -z $packages ]]; } || ! "${podman[@]}" image exists "$base"; then
-    if [[ -n $packages ]]; then
-        build_image Containerfile --pull=missing --tag "$base"
-    else
-        build_image Containerfile --pull=missing --tag "$base" "${build_flags[@]}"
-    fi
+if [[ $mode != build && ( $workspace_path == *:* || /$workspace_path/ == *//* ||
+    /$workspace_path/ == */./* || /$workspace_path/ == */../* ) ]]; then
+    fail "--workspace-path must be a path below /workspace, such as /workspace/project/repo"
 fi
-image=$base
-if [[ -n $packages ]]; then
-    base_id=$("${podman[@]}" image inspect --format '{{.Id}}' "$base")
-    layer_key=$({ printf '%s\n%s\n' "$base_id" "$packages"; cat -- "$root/packages.Containerfile"; } | hash)
-    image=localhost/agent-pod-project:$layer_key
+container_workspace=/workspace/$workspace_path
+
+if [[ -n $custom_image ]]; then
+    image=$("${podman[@]}" image inspect --format '{{.Id}}' -- "$custom_image") ||
+        fail "cannot resolve a local Podman image: $custom_image"
+else
+    base_key=$(cat -- "$root/Containerfile" "$root/agent-pod-entrypoint" | hash)
+    image=localhost/agent-pod-base:$base_key
+    build_flags=()
+    if $rebuild; then build_flags+=(--no-cache); fi
     if $rebuild || ! "${podman[@]}" image exists "$image"; then
-        build_image packages.Containerfile --pull=never --from "$base_id" --tag "$image" \
-            --build-arg "PROJECT_PACKAGES=$packages" "${build_flags[@]}"
+        build_image --pull=missing --tag "$image" "${build_flags[@]}"
     fi
 fi
 if [[ $mode == build ]]; then
@@ -185,51 +165,63 @@ if [[ $mode == build ]]; then
     exit 0
 fi
 
-if [[ -z $state_dir ]]; then
-    checkout_key=$(printf '%s' "$workspace" | hash)
-    state_dir=${XDG_DATA_HOME:-$HOME/.local/share}/agent-pod/projects/$checkout_key/opencode
-fi
-mkdir -p -- "$state_dir"
+opencode_config=$config_dir/opencode/$opencode_profile
+opencode_data=${XDG_DATA_HOME:-$HOME/.local/share}/agent-pod/opencode/$opencode_profile
+opencode_state=${XDG_STATE_HOME:-$HOME/.local/state}/agent-pod/opencode/$opencode_profile
+mkdir -p -- "$opencode_config" "$opencode_data" "$opencode_state"
 
 selinux=
 if [[ -e /sys/fs/selinux/enforce ]]; then selinux=,z; fi
 run_args=(
     --rm --pull=never --userns=keep-id:uid=1000,gid=1000 --user 1000:1000
     --cap-drop=all --security-opt=no-new-privileges --http-proxy=false
-    --workdir /workspace
-    "${forward_env[@]}"
+    --workdir "$container_workspace"
+    "${container_env[@]}"
     --env HOME=/home/agent
     --env XDG_CONFIG_HOME=/home/agent/.config
     --env XDG_DATA_HOME=/home/agent/.local/share
+    --env XDG_STATE_HOME=/home/agent/.local/state
 )
-mount_path "$workspace" /workspace rw
-mount_path "$state_dir" /home/agent/.local/share/opencode rw
+mount_path "$workspace" "$container_workspace" rw
+mount_path "$opencode_data" /home/agent/.local/share/opencode rw
+mount_path "$opencode_config" /home/agent/.config/opencode rw
+mount_path "$opencode_state" /home/agent/.local/state/opencode rw
 
-if [[ -n $skills_dir || -d $config_dir/skills ]]; then
-    skills_dir=${skills_dir:-$config_dir/skills}
-    [[ -d $skills_dir ]] || fail "skills directory not found: $skills_dir"
-    mount_path "$skills_dir" /home/agent/.config/opencode/skills ro
+if [[ -d $config_dir/skills ]]; then
+    mount_path "$config_dir/skills" /.opencode/skills ro
 fi
-if [[ -n $agents_dir || -d $config_dir/agents ]]; then
-    agents_dir=${agents_dir:-$config_dir/agents}
+skills_sources=()
+for skills_dir in "${skills_dirs[@]}"; do
+    [[ -d $skills_dir ]] || fail "skills directory not found: $skills_dir"
+    target=/run/agent-pod/skills/${#skills_sources[@]}
+    mount_path "$skills_dir" "$target" ro
+    skills_sources+=("\"$target\"")
+done
+if (( ${#skills_sources[@]} )); then
+    skills_json=$(IFS=,; printf '[%s]' "${skills_sources[*]}")
+    run_args+=(--env "AGENT_POD_SKILLS_JSON=$skills_json")
+fi
+
+if [[ -d $config_dir/agents ]]; then
+    agents_dirs=("$config_dir/agents" "${agents_dirs[@]}")
+fi
+for index in "${!agents_dirs[@]}"; do
+    agents_dir=${agents_dirs[index]}
     [[ -d $agents_dir ]] || fail "agents directory not found: $agents_dir"
-    mount_path "$agents_dir" /home/agent/.config/opencode/agents ro
+    mount_path "$agents_dir" "/run/agent-pod/agents/$index" ro
+done
+if (( ${#agents_dirs[@]} )); then
+    run_args+=(--env "AGENT_POD_AGENT_ROOTS=${#agents_dirs[@]}")
 fi
 
 if ! $no_git_auth; then
     profile_dir=$config_dir/git/$git_profile
-    if [[ -f $profile_dir/config ]]; then
-        mount_path "$profile_dir/config" /run/agent-pod/gitconfig ro
-        run_args+=(--env GIT_CONFIG_GLOBAL=/run/agent-pod/gitconfig)
-    fi
-    if [[ -f $profile_dir/credentials ]]; then
-        mount_path "$profile_dir/credentials" /run/agent-pod/credentials ro
-        run_args+=(
-            --env GIT_CONFIG_COUNT=2
-            --env GIT_CONFIG_KEY_0=credential.helper --env GIT_CONFIG_VALUE_0=
-            --env GIT_CONFIG_KEY_1=credential.helper --env GIT_CONFIG_VALUE_1=agent-pod
-        )
-    fi
+    mkdir -p -- "$profile_dir"
+    mount_path "$profile_dir" /run/agent-pod/git rw
+    run_args+=(
+        --env GIT_CONFIG_GLOBAL=/run/agent-pod/git/config
+        --env GIT_CONFIG_SYSTEM=/etc/agent-pod-gitconfig
+    )
 fi
 
 ssh_state=${XDG_STATE_HOME:-$HOME/.local/state}/agent-pod/ssh/$ssh_profile
@@ -238,17 +230,8 @@ mount_path "$ssh_state" /run/agent-pod/ssh-state rw
 
 if ! $no_ssh_auth; then
     ssh_dir=$config_dir/ssh/$ssh_profile
-    if [[ ! -d $ssh_dir ]]; then
-        ssh_dir=$config_dir/git/$ssh_profile/ssh
-    fi
-    if [[ -d $ssh_dir ]]; then
-        mount_path "$ssh_dir" /run/agent-pod/ssh ro
-    fi
-    if $ssh_agent; then
-        [[ -S ${SSH_AUTH_SOCK:-} ]] || fail "--ssh-agent requires a working SSH_AUTH_SOCK"
-        mount_path "$SSH_AUTH_SOCK" /run/agent-pod/ssh-agent ro ''
-        run_args+=(--env SSH_AUTH_SOCK=/run/agent-pod/ssh-agent)
-    fi
+    mkdir -p -- "$ssh_dir"
+    mount_path "$ssh_dir" /run/agent-pod/ssh rw
 fi
 
 case $mode in
@@ -265,7 +248,8 @@ case $mode in
         ;;
     sessions) command_args=(session list --standalone "$@") ;;
     shell)
-        run_args+=(--interactive --tty --detach-keys= --entrypoint /bin/bash)
+        run_args+=(--interactive --tty --detach-keys=
+            --entrypoint '["/usr/local/bin/agent-pod-entrypoint","/bin/bash"]')
         command_args=("$@")
         ;;
 esac
